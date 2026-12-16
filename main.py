@@ -41,10 +41,14 @@ def solve(data):
                     buckets[0].append(h)
                     pending += 1
             d = 0
+            idx = 0
             while pending:
-                b = buckets[d % size]
+                b = buckets[idx]
                 if not b:
                     d += 1
+                    idx += 1
+                    if idx == size:
+                        idx = 0
                     continue
                 while b:
                     u = b.pop()
@@ -54,13 +58,20 @@ def solve(data):
                     count += 1
                     total += d
                     for e in adj[u]:
-                        nd = d + (e & 1048575)
+                        w = e & 1048575
+                        nd = d + w
                         v = e >> 20
                         if nd < dist[v]:
                             dist[v] = nd
-                            buckets[nd % size].append(v)
+                            j = idx + w
+                            if j >= size:
+                                j -= size
+                            buckets[j].append(v)
                             pending += 1
                 d += 1
+                idx += 1
+                if idx == size:
+                    idx = 0
         else:
             heap = []
             for h in hubs:
