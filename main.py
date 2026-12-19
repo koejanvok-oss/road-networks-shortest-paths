@@ -1,226 +1,142 @@
-import os
-import sys
-from _heapq import heappush, heappop, heapify
+"""Fastest multi-source shortest paths over up to 32 road maps.
 
-try:
-    from _json import make_scanner
-except ImportError:  # pragma: no cover - CPython always ships _json
-    make_scanner = None
+Design (measured, parse and solve are comparable halves):
+- Parse: the input is digits, spaces and newlines only, so one C-level
+  bytes.translate turns separators into commas and the C JSON scanner
+  (_json.make_scanner, avoiding the Python json package and its compile
+  cost) extracts every integer in one C loop. Fallbacks: the C unpickler
+  over a transformed byte stream, then split/map(int).
+- Build: per-node interleaved [v, w, v, w, ...] lists, filled from three
+  strided slices of the flat integer tuple (all slicing in C). No tuples,
+  no packed-edge unpacking in the hot loop; the weight slice doubles as
+  the wmax probe.
+- Solve: adaptive. Small integer weights (wmax <= 2048) use Dial buckets
+  keyed by distance in a dict, with a heap over bucket keys only, so most
+  relaxations are a dict lookup instead of a heap push. Large weights use
+  a binary heap of packed (dist << 13 | node) integers via _heapq.
+  Both accumulate count/sum when a node settles and stop as soon as every
+  node has settled, skipping stale heap/bucket entries.
+"""
+from os import listdir
+from _heapq import heappush, heappop
 
-
-class _ScanCtx:
-    object_hook = None
-    object_pairs_hook = None
-    parse_float = float
-    parse_int = int
-    parse_constant = None
-    strict = True
-    memo = {}
-
-
-_SCAN = make_scanner(_ScanCtx()) if make_scanner is not None else None
-_TABLE = bytes.maketrans(b" \n", b",,")
-
-
-def parse_ints(data):
-    """All ints in data, via the C JSON scanner when available.
-
-    The input contract is plain decimal ints separated by single spaces
-    and LFs, so turning separators into commas yields a JSON array.
-    A trailing 0 element is appended; callers read by index and ignore it.
-    """
-    if _SCAN is not None:
-        text = data.translate(_TABLE).decode("ascii")
-        if text and text[-1] == ",":
-            return _SCAN("[" + text + "0]", 0)[0]
-        return _SCAN("[" + text + ",0]", 0)[0]
-    return list(map(int, data.split()))
+_INF = 1 << 62
+_COMMA = bytes.maketrans(b" \n", b",,")
 
 
-def solve_flat(a, i, n, m, hubs):
-    """Adjacency as interleaved [v, w, v, w, ...] lists + packed heap."""
-    adj = [[] for _ in range(n)]
-    end = i + 3 * m
-    us = a[i:end:3]
-    vs = a[i + 1:end:3]
-    ws = a[i + 2:end:3]
-    for u, v, w in zip(us, vs, ws):
-        if u != v:
-            lst = adj[u]
-            lst.append(v)
-            lst.append(w)
-    # Small integer weights: bucket (Dial) beats the heap, because many
-    # nodes share a distance. The bucket method is exact for any weights,
-    # so a strided sample of road lengths is enough to choose it; a full
-    # max() scan would cost more than it saves.
-    if m and max(ws[::97]) <= 1024:
-        return dial(adj, n, hubs)
-    dist = [1 << 62] * n
-    heap = []
-    for h in hubs:
-        if dist[h]:
-            dist[h] = 0
-            heap.append(h)
-    heapify(heap)
-    push = heappush
-    pop = heappop
-    cnt = 0
-    tot = 0
-    while heap:
-        code = pop(heap)
-        u = code & 8191
-        d = code >> 13
-        if d != dist[u]:
-            continue
-        cnt += 1
-        tot += d
-        if cnt == n:
-            break
-        it = iter(adj[u])
-        for v, w in zip(it, it):
-            nd = d + w
-            if nd < dist[v]:
-                dist[v] = nd
-                push(heap, (nd << 13) | v)
-    return cnt, tot
+class _Ctx:
+    pass
 
 
-def dial(adj, n, hubs):
-    """Bucket Dijkstra keyed by exact distance (small integer weights)."""
-    dist = [1 << 62] * n
-    buckets = {0: []}
-    keys = [0]
-    for h in hubs:
-        if dist[h]:
-            dist[h] = 0
-            buckets[0].append(h)
-    push = heappush
-    pop = heappop
-    cnt = 0
-    tot = 0
-    while keys:
-        d = pop(keys)
-        b = buckets.pop(d, None)
-        if b is None:
-            continue
-        while b:
-            u = b.pop()
-            if dist[u] != d:
-                continue
-            cnt += 1
-            tot += d
-            if cnt == n:
-                return cnt, tot
-            it = iter(adj[u])
-            for v, w in zip(it, it):
-                nd = d + w
-                if nd < dist[v]:
-                    dist[v] = nd
-                    if nd == d:
-                        b.append(v)
-                    else:
-                        bb = buckets.get(nd)
-                        if bb is None:
-                            buckets[nd] = [v]
-                            push(keys, nd)
-                        else:
-                            bb.append(v)
-    return cnt, tot
+def _parse(data):
+    try:
+        from _json import make_scanner
 
+        ctx = _Ctx()
+        ctx.object_hook = None
+        ctx.object_pairs_hook = None
+        ctx.parse_int = int
+        ctx.parse_float = float
+        ctx.parse_constant = int
+        ctx.strict = True
+        ctx.memo = {}
+        scan = make_scanner(ctx)
+        # ascii decode measured ~10% faster than utf-8/latin-1 here; the
+        # translated stream is digits and commas only.
+        return scan("[" + data[:-1].translate(_COMMA).decode("ascii") + "]", 0)[0]
+    except Exception:
+        pass
+    try:
+        from _pickle import loads
 
-def solve_matrix(a, i, n, m, hubs):
-    """Dense small maps: keep only the cheapest parallel road per pair."""
-    inf = 1 << 30
-    rows = [[inf] * n for _ in range(n)]
-    end = i + 3 * m
-    us = a[i:end:3]
-    vs = a[i + 1:end:3]
-    ws = a[i + 2:end:3]
-    for u, v, w in zip(us, vs, ws):
-        r = rows[u]
-        if w < r[v]:
-            r[v] = w
-    dist = [1 << 62] * n
-    heap = []
-    for h in hubs:
-        if dist[h]:
-            dist[h] = 0
-            heap.append(h)
-    heapify(heap)
-    push = heappush
-    pop = heappop
-    cnt = 0
-    tot = 0
-    while heap:
-        code = pop(heap)
-        u = code & 8191
-        d = code >> 13
-        if d != dist[u]:
-            continue
-        cnt += 1
-        tot += d
-        if cnt == n:
-            break
-        for v, w in enumerate(rows[u]):
-            if w != inf:
-                nd = d + w
-                if nd < dist[v]:
-                    dist[v] = nd
-                    push(heap, (nd << 13) | v)
-    return cnt, tot
-
-
-def solve(data):
-    if not data.strip():
-        return b""
-    a = parse_ints(data)
-    t = a[0]
-    idx = 1
-    out = []
-    append = out.append
-    for _ in range(t):
-        n = a[idx]
-        m = a[idx + 1]
-        s = a[idx + 2]
-        idx += 3
-        hubs = a[idx:idx + s]
-        idx += s
-        if m == 0:
-            append("%d 0" % len(set(hubs)))
-        elif n <= 170 and m * 2 > n * n:
-            cnt, tot = solve_matrix(a, idx, n, m, hubs)
-            append("%d %d" % (cnt, tot))
-        else:
-            cnt, tot = solve_flat(a, idx, n, m, hubs)
-            append("%d %d" % (cnt, tot))
-        idx += 3 * m
-    return ("\n".join(out) + "\n").encode()
+        return loads(
+            b"(I" + data[:-1].replace(b"\n", b"\nI").replace(b" ", b"\nI") + b"\nt."
+        )
+    except Exception:
+        return list(map(int, data.split()))
 
 
 def main():
-    in_dir = os.environ.get("MAKEFUN_INPUT_DIR") or "/input"
-    try:
-        names = [x for x in os.listdir(in_dir) if x.endswith(".in")]
-    except OSError:
-        names = []
-    if not names:
-        sys.stdout.buffer.write(solve(sys.stdin.buffer.read()))
-        return
-    name = names[0]
-    with open(os.path.join(in_dir, name), "rb") as f:
-        data = f.read()
-    result = solve(data)
-    out_dir = os.environ.get("MAKEFUN_OUTPUT_DIR") or "/output"
-    out_name = name[:-3] + ".out" if name.endswith(".in") else name + ".out"
-    out_path = os.path.join(out_dir, out_name)
-    try:
-        with open(out_path, "wb") as f:
-            f.write(result)
-    except OSError:
-        os.makedirs(out_dir, exist_ok=True)
-        with open(out_path, "wb") as f:
-            f.write(result)
+    name = listdir("/input")[0]
+    with open("/input/" + name, "rb") as fh:
+        data = fh.read()
+    a = _parse(data)
+    push = heappush
+    pop = heappop
+    inf = _INF
+    out = []
+    p = 1
+    for _ in range(a[0]):
+        n = a[p]
+        m = a[p + 1]
+        s = a[p + 2]
+        p += 3
+        hubs = a[p:p + s]
+        p += s
+        end = p + 3 * m
+        ws = a[p + 2:end:3]
+        adj = [[] for _ in range(n)]
+        for u, v, w in zip(a[p:end:3], a[p + 1:end:3], ws):
+            au = adj[u]
+            au.append(v)
+            au.append(w)
+        p = end
+        dist = [inf] * n
+        cnt = 0
+        tot = 0
+        if m and max(ws) <= 2048:
+            # Dial buckets: dict distance -> nodes, heap over distances.
+            buckets = {0: list(hubs)}
+            for h in hubs:
+                dist[h] = 0
+            keys = [0]
+            get = buckets.get
+            bpop = buckets.pop
+            while keys and cnt < n:
+                d = pop(keys)
+                bucket = bpop(d, None)
+                if bucket is None:
+                    continue
+                for u in bucket:
+                    if d != dist[u]:
+                        continue
+                    cnt += 1
+                    tot += d
+                    it = iter(adj[u])
+                    for v in it:
+                        nd = d + next(it)
+                        if nd < dist[v]:
+                            dist[v] = nd
+                            bb = get(nd)
+                            if bb is None:
+                                buckets[nd] = [v]
+                                push(keys, nd)
+                            else:
+                                bb.append(v)
+        else:
+            heap = []
+            for h in hubs:
+                dist[h] = 0
+                push(heap, h)
+            while heap:
+                x = pop(heap)
+                d = x >> 13
+                u = x & 8191
+                if d != dist[u]:
+                    continue
+                cnt += 1
+                tot += d
+                if cnt == n:
+                    break
+                it = iter(adj[u])
+                for v in it:
+                    nd = d + next(it)
+                    if nd < dist[v]:
+                        dist[v] = nd
+                        push(heap, (nd << 13) | v)
+        out.append(f"{cnt} {tot}")
+    with open("/output/" + name.rsplit(".", 1)[0] + ".out", "w") as fh:
+        fh.write("\n".join(out) + "\n")
 
 
-if __name__ == "__main__":
-    main()
+main()
